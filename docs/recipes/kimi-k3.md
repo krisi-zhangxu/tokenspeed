@@ -155,7 +155,7 @@ After the server reports ready, [verify the served model](#verify-the-server).
 ### Serve with Gluon Petit MegaMoE
 
 For Gluon Petit MegaMoE on one node with 8x gfx950 and MXFP4 expert weights,
-use attention DP8 and EP8, with at most 1024 tokens per rank:
+use attention DP8 and EP8:
 
 ```bash
 TORCH_NCCL_BLOCKING_WAIT=1 tokenspeed serve moonshotai/Kimi-K3 \

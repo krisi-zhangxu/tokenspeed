@@ -59,8 +59,7 @@ also supports Gluon Petit MegaMoE.
 ## Optional: Use Gluon Petit MegaMoE on AMD CDNA4
 
 Use this configuration for GPT-OSS 120B with MXFP4 weights on one node with
-eight gfx950 GPUs. This backend supports at most 1024 prefill or decode tokens
-per rank.
+eight gfx950 GPUs.
 
 1. Start the server with tensor parallelism set to 1, data parallelism set to
    8, and expert parallelism set to 8. Select Gluon Petit for both the
