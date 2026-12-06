@@ -1410,6 +1410,16 @@ TEST_F(PrefillChunkYieldSuite, TheCarriedPromptsTakeAtMostTheKnob) {
     EXPECT_EQ(Round(), (PrefillRows{{"long", 88, 120, 120}}));
 }
 
+TEST_F(PrefillChunkYieldSuite, AShorterPromptFitsTheYieldLeftByAnEarlierWholePrompt) {
+    SubmitPrompt("long", MakeTokens(120, 1000));
+    EXPECT_EQ(Round(), (PrefillRows{{"long", 0, 32, 120}}));
+    SubmitPrompt("first", MakeTokens(12, 2000));
+    SubmitPrompt("middle", MakeTokens(8, 3000));
+    SubmitPrompt("last", MakeTokens(4, 4000));
+    EXPECT_EQ(Round(), (PrefillRows{{"first", 0, 12, 12}, {"last", 0, 4, 4}, {"long", 32, 48, 120}}));
+    EXPECT_EQ(Round(), (PrefillRows{{"middle", 0, 8, 8}, {"long", 48, 72, 120}}));
+}
+
 // A prompt larger than the knob never changes what a chunk gives way to: a
 // 17-token one is passed over, not a stop, so the chunk still gives way to
 // the two 8-token prompts behind it. And with 12 tokens left after p0, the
@@ -1646,7 +1656,7 @@ TEST_F(PrefillChunkYieldSuite, AResidentChunkFillsInRankOrderAfterItsAdmission) 
 // before a. "x" fits neither the knob beside s1 and s2 nor what is left.
 TEST_F(PrefillChunkYieldSuite, TheRankedFillEndsAtItsFirstCapacityFailure) {
     pages_ = 28;
-    Restart(16);
+    Restart(14);
     config_.enable_short_prefill_first = true;
     scheduler_ = std::make_unique<Scheduler>(config_);
     const std::vector<std::int32_t> earlier = MakeTokens(40, 5000);
@@ -1838,24 +1848,23 @@ TEST_F(PrefillChunkYieldSuite, TheBatchSlotsAndKvPagesBoundTheFill) {
     EXPECT_EQ(Round(), filled) << "a 6-page KV budget";
 }
 
-// The fill takes from the round's one list of whole prompts, so it probes at
-// most eight waiting prompts: behind seven too long to fill the 24 tokens the
-// junction leaves, the eighth fills 4 of them and the ninth, never probed,
-// waits, with the knob at 0 too.
-TEST_F(PrefillChunkYieldSuite, TheFillProbesAtMostEightPrompts) {
+// The boundary candidate fits beside the resident. A further identical
+// prompt would fit too if the policy walked beyond its lookahead.
+TEST_F(PrefillChunkYieldSuite, TheFillBoundsItsLookaheadWithAndWithoutYield) {
     hybrid_ = true;
     for (const std::int32_t yield : {16, 0}) {
-        SCOPED_TRACE(::testing::Message() << "knob " << yield);
+        SCOPED_TRACE(::testing::Message() << "yield " << yield);
         Restart(yield);
         const std::vector<std::int32_t> shared = MakeTokens(8, 5000);
         Publish("earlier", Extending(shared, {5100, 5101, 5102}));
         SubmitPrompt("holder", Extending(shared, MakeTokens(12, 8000)));
-        for (int i = 1; i <= 7; ++i) {
+        const int limit = yield > 0 ? 16 : 8;
+        for (int i = 1; i < limit; ++i) {
             SubmitPrompt("long" + std::to_string(i), MakeTokens(40, 10000 + 100 * i));
         }
-        SubmitPrompt("s8", MakeTokens(4, 2000));
-        SubmitPrompt("s9", MakeTokens(4, 3000));
-        EXPECT_EQ(Round(), (PrefillRows{{"s8", 0, 4, 4}, {"holder", 0, 8, 20}}));
+        SubmitPrompt("inside", MakeTokens(4, 2000));
+        SubmitPrompt("outside", MakeTokens(4, 3000));
+        EXPECT_EQ(Round(), (PrefillRows{{"inside", 0, 4, 4}, {"holder", 0, 8, 20}}));
     }
 }
 

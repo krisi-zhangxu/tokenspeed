@@ -863,6 +863,8 @@ private:
         const std::int32_t decode_reserve_;
         Request* serial_holder_{nullptr};
         std::size_t serial_holder_row_{0};
+        // Failed complete-only probes since the last admission in this plan.
+        std::vector<std::pair<const Request*, std::int32_t>> unavailable_whole_;
         Request* blocked_resident_{nullptr};
     };
 

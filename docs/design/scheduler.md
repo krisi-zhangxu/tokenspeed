@@ -448,7 +448,7 @@ cannot finish its prompt this round — a resident's, or a new prompt's first �
 shares its forward with waiting bootstrapped prompts that fit whole: they
 fill the budget it leaves and, with `prefill_chunk_yield_tokens` N
 (`--prefill-chunk-yield-tokens`, opt-in), it first gives way to them. Once per
-round, `wholePromptsAfter` probes up to eight `Submitted` candidates (for a
+round, `wholePromptsAfter` probes up to sixteen `Submitted` candidates with chunk yield enabled, and eight with it disabled (for a
 new prompt's chunk, only those behind it). With chunk yield enabled, a
 candidate whose confirmed peer Host prefix is still held can use its published
 end to estimate the input tokens, replay included, when they fit the yield
@@ -460,15 +460,23 @@ exclude a candidate whose first missing KV page the resident is about to publish
 After the holder's chunk, complete-only Device admission matches every carried
 prompt against the current cache and checks capacity. For a candidate sized
 from its published end, this is where pending stores and junctions can prevent
-it from running, leaving some of the yielded budget unused. A 100k-token prompt
+it from running. After a complete-only attempt discovers a KV junction that
+cuts the first chunk, subsequent sizing probes the live cache for that lease.
+When the junction disappears the prompt can again run beside the holder. A 100k-token prompt
 with 1k input tokens left, including replay, needs 1k tokens of budget. With N > 0,
 `carriedPrompts` keeps those of at most N tokens in FIFO order while together
 they fit N, the batch, the free request slots and, with `max_kv_page_num`, the
-page budget. The chunk then ends on the last page (with aligned State
+page budget. A candidate too large for the remaining tokens or pages leaves
+the rest of the FIFO window available to smaller prompts. Exhausting the
+request or batch slots ends the carry. The chunk then ends on the last page (with aligned State
 checkpoints, segment boundary) at least their total before the end of its
 budget (`YieldingChunkBudget`). Once it is admitted and keeps the head of
 line, `carryWholePrompts` admits each carried prompt only if its first chunk
-completes it on the budget left; the first capacity failure ends the fill.
+completes it on the budget left. Complete-only admission checks that the
+final prompt page fits the batch page limit before prefix matching. A second
+complete-only attempt at the same or smaller quota can reuse an unavailable
+result until another admission changes the cache or a new round starts.
+A physical capacity failure ends the fill.
 Then whatever budget the chunk still leaves — a junction (§1) or another cut
 ended it short, or it gave way to nothing, like a prompt that fits the budget
 but is cut at its junction — is filled the same way from the same list

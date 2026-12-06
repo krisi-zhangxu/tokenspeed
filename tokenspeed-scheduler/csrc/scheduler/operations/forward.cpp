@@ -860,6 +860,13 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
     // A carried prompt runs whole or waits: one this budget or its shaping
     // would leave incomplete is not admitted, and that is no capacity failure.
     if (must_complete && tokens_this_round != unscheduled) {
+        // A held prefix sizes the suffix, but says nothing about a later KV
+        // junction. Recheck the live route before yielding to this lease again.
+        if (junction_tokens > hit_tokens) {
+            if (auto& hold = request->GetIf<fsm::Submitted>()->admission.storage_hold) {
+                hold->probe_for_carry = true;
+            }
+        }
         return FirstChunkOutcome{};
     }
     // Accounting only, read before Admit takes the probe: what a Host suffix
@@ -2236,7 +2243,7 @@ std::optional<std::int32_t> Scheduler::wholePromptTokens(Request& request, Reque
                                                          bool has_state_group) {
     const auto& ready = request.GetIf<fsm::Submitted>()->admission.storage_hold;
     std::int32_t hit_tokens = 0;
-    if (config_.prefill_chunk_yield_tokens > 0 && ready && peer_host_landings_) {
+    if (config_.prefill_chunk_yield_tokens > 0 && ready && !ready->probe_for_carry && peer_host_landings_) {
         const auto landed = peer_host_landings_->PublishedPrefixTokens(ready->lease);
         if (landed > 0 && landed <= cacheablePrefixTokens(request) &&
             request.PrefillSize() - landed + coordinator_.ReplayTokens(landed) <= config_.prefill_chunk_yield_tokens) {

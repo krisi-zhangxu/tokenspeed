@@ -111,18 +111,34 @@ PrefillAdmission Scheduler::PrefillContext::Admit(const PrefillAllocation& alloc
         return {PrefillAdmissionStatus::kStopped};
     }
     if (!scheduler_.prefillAllowed(request, build_)) return {PrefillAdmissionStatus::kStopped};
+    // A whole prompt consumes pages through its final token, including its
+    // prefix. Carry and FIFO fill share this check before matching the cache.
+    if (must_complete && Config().max_kv_page_num > 0 &&
+        CeilDiv(request.PrefillSize(), Config().prefix_granularity) > build_.kv_page_budget) {
+        return {PrefillAdmissionStatus::kUnavailable};
+    }
+    if (must_complete && std::ranges::any_of(unavailable_whole_, [&](const auto& prior) {
+            return prior.first == &request && allocation.max_tokens <= prior.second;
+        })) {
+        return {PrefillAdmissionStatus::kUnavailable};
+    }
     feedback_.admission_failed = false;
     feedback_.chunk_gave_way = false;
     auto operation = scheduler_.schedulePrefillCandidate(build_.plan, feedback_, &request, allocation.max_tokens,
                                                          decode_reserve_, build_.load_backs, build_.kv_page_budget,
                                                          allocation.yield_tokens, must_complete);
     if (!operation) {
-        if (!feedback_.admission_failed) return {PrefillAdmissionStatus::kUnavailable};
+        if (!feedback_.admission_failed) {
+            if (must_complete) unavailable_whole_.emplace_back(&request, allocation.max_tokens);
+            return {PrefillAdmissionStatus::kUnavailable};
+        }
         if (!must_complete) spdlog::debug("[Scheduler] prefill {} blocked on capacity", request.Id());
+        unavailable_whole_.clear();
         feedback_.NoteCapacityBlocked(&request);
         if (!first) blocked_resident_ = &request;
         return {PrefillAdmissionStatus::kCapacityBlocked};
     }
+    unavailable_whole_.clear();
     if (first) scheduler_.prefill_policy_->FirstAdmissionSucceeded(candidates_, request);
     if (!must_complete) {
         spdlog::debug("[Scheduler] prefill {} scheduled ({} tokens)", request.Id(), operation->input_length);

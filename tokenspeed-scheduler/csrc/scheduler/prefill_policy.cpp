@@ -51,8 +51,9 @@ std::vector<WholePrompt> wholePromptsAfter(PrefillSchedulingContext& context, st
     const auto& config = context.Config();
     const auto candidates = context.Candidates();
     std::vector<WholePrompt> prompts;
+    const auto probe_limit = config.prefill_chunk_yield_tokens > 0 ? 16 : kMaxYieldProbesPerRound;
     std::int32_t probes = 0;
-    for (std::size_t index = from; index < candidates.size() && probes < kMaxYieldProbesPerRound; ++index) {
+    for (std::size_t index = from; index < candidates.size() && probes < probe_limit; ++index) {
         Request* request = candidates[index];
         if (!request->Is<fsm::Submitted>() || !context.Eligible(*request)) continue;
         ++probes;
@@ -78,9 +79,14 @@ std::vector<WholePrompt> carriedPrompts(PrefillSchedulingContext& context, std::
             !prompt.request->Is<fsm::Submitted>() || !context.Eligible(*prompt.request))
             continue;
         const auto count = static_cast<std::int64_t>(carried.size()) + 1;
-        if (tokens + prompt.tokens > config.prefill_chunk_yield_tokens || count + 1 > budget.batch_slots ||
-            count > slots || (config.max_kv_page_num > 0 && pages + prompt.pages > page_budget))
+        if (count + 1 > budget.batch_slots || count > slots) {
             break;
+        }
+        // A later whole prompt may fit the remaining token or page budget.
+        if (tokens + prompt.tokens > config.prefill_chunk_yield_tokens ||
+            (config.max_kv_page_num > 0 && pages + prompt.pages > page_budget)) {
+            continue;
+        }
         tokens += prompt.tokens;
         pages += prompt.pages;
         carried.push_back(prompt);
