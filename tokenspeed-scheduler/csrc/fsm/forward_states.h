@@ -140,6 +140,7 @@ inline std::span<const std::int32_t> ComputeShiftedInputIds(const TokenContainer
 struct StorageReadyHold {
     StorageLease lease;
     std::int64_t deadline_us;
+    bool probe_for_carry{false};
 };
 
 // Resources shared by pre-admission states. Moving a state carries the hold

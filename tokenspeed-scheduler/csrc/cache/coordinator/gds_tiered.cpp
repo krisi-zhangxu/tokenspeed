@@ -41,7 +41,7 @@
 namespace tokenspeed {
 namespace {
 using KeySet = std::unordered_set<CacheKey, CacheKeyHash>;
-enum class CandidateScope { kBothTiers, kDeviceWithoutMigration, kHostOnly };
+enum class CandidateScope { kBothTiers, kDeviceWithoutMigration, kHostPlacement };
 struct Component {
     TieredGdsPlan::Member member;
     std::optional<std::size_t> position;
@@ -164,61 +164,8 @@ public:
             baseline_.push_back(route.Available());
             held_.push_back(route.pending || (preview_ && preview_->Holds(points_[u].hash)));
         }
-        // Optional Host replication cannot change Device placement or choose
-        // logical loss, so it needs routes but no Device candidate census.
-        for (std::size_t tier = candidate_scope == CandidateScope::kHostOnly ? 1 : 0; tier < NumTiers(); ++tier) {
-            ProfileSpan candidates_span{"Planner::Candidates"};
-            const auto& pool = Pool(tier);
-            capacity_[tier] = std::make_unique<CacheEvictionPlan>(pool, store.Groups());
-            if (tier == 1 && host_exclusions_) {
-                // Device pressure under write-through never requests Host space.
-                // Pinned or protected Host State still holds its recovery point.
-                for (std::size_t u = 0; u < points_.size(); ++u) {
-                    for (std::size_t g = 0; g < store.Groups().size(); ++g) {
-                        if (!store.GroupIsState(g)) continue;
-                        const CacheKey key{.group_id = static_cast<std::uint32_t>(g), .content_hash = points_[u].hash};
-                        const auto location = store.LocationOf(pool, g, key);
-                        if (location && !CanRemoveHost(key, *location)) held_[u] = true;
-                    }
-                }
-                continue;
-            }
-            std::size_t entries = 0;
-            for (const auto& group : store.Groups()) entries += group.Index().NumEntries(pool);
-            if (tier == 0 && constraints) entries += constraints->request_reclaim_candidates.size();
-            components_[tier].reserve(entries);
-            by_location_[tier].reserve(entries);
-            std::pmr::monotonic_buffer_resource scratch;
-            const CacheEvictionCandidates::LocationSet empty{&scratch};
-            CacheEvictionCandidates candidates{store.Groups(), pool, CheckpointAging{}};
-            while (auto c = candidates.Next(
-                       tier == 0 && constraints ? std::span{constraints->request_reclaim_candidates}
-                                                : std::span<const CacheEvictionCandidates::Candidate>{},
-                       constraints
-                           ? (tier == 0 ? constraints->protected_locations : constraints->host_protected_locations)
-                           : empty,
-                       tier == 0 && constraints ? constraints->request_reclaim_locations : empty,
-                       [](CacheBlockLocation) { return false; })) {
-                const auto& index = store.Groups()[c->group_id].Index();
-                auto key = index.KeyOf(pool, c->location);
-                const auto metadata = index.MetadataFor(pool, c->location);
-                if (!by_location_[tier].TryEmplace(c->location, components_[tier].size()).second) continue;
-                const bool reclaim =
-                    tier == 0 && constraints && constraints->request_reclaim_locations.contains(c->location);
-                components_[tier].push_back(
-                    {{c->group_id, c->location, key, reclaim},
-                     key ? layout_->Position(*key) : std::nullopt,
-                     metadata && (metadata->demoted || (metadata->session && metadata->session->demoted))});
-            }
-            for (std::size_t u = 0; u < points_.size(); ++u) {
-                for (std::size_t g = 0; g < store.Groups().size(); ++g) {
-                    if (!store.GroupIsState(g)) continue;
-                    const CacheKey key{.group_id = static_cast<std::uint32_t>(g), .content_hash = points_[u].hash};
-                    if (auto loc = store.LocationOf(pool, g, key); loc && !by_location_[tier].contains(*loc))
-                        held_[u] = true;
-                }
-            }
-        }
+        if (candidate_scope != CandidateScope::kHostPlacement) GatherCandidates(0, constraints);
+        if (NumTiers() > 1) GatherCandidates(1, constraints);
     }
 
     bool ReleaseDeviceCopy(const CacheKey& key) {
@@ -419,6 +366,58 @@ public:
     }
 
 private:
+    void GatherCandidates(std::size_t tier, const AdmissionCandidateConstraints* constraints) {
+        ProfileSpan candidates_span{"Planner::Candidates"};
+        const auto& pool = Pool(tier);
+        capacity_[tier] = std::make_unique<CacheEvictionPlan>(pool, store_.Groups());
+        if (tier == 1 && host_exclusions_) {
+            // Device pressure under write-through never requests Host space.
+            // Pinned or protected Host State still holds its recovery point.
+            for (std::size_t u = 0; u < points_.size(); ++u) {
+                for (std::size_t g = 0; g < store_.Groups().size(); ++g) {
+                    if (!store_.GroupIsState(g)) continue;
+                    const CacheKey key{.group_id = static_cast<std::uint32_t>(g), .content_hash = points_[u].hash};
+                    const auto location = store_.LocationOf(pool, g, key);
+                    if (location && !CanRemoveHost(key, *location)) held_[u] = true;
+                }
+            }
+            return;
+        }
+        std::size_t entries = 0;
+        for (const auto& group : store_.Groups()) entries += group.Index().NumEntries(pool);
+        if (tier == 0 && constraints) entries += constraints->request_reclaim_candidates.size();
+        components_[tier].reserve(entries);
+        by_location_[tier].reserve(entries);
+        std::pmr::monotonic_buffer_resource scratch;
+        const CacheEvictionCandidates::LocationSet empty{&scratch};
+        CacheEvictionCandidates candidates{store_.Groups(), pool, CheckpointAging{}};
+        while (auto c = candidates.Next(
+                   tier == 0 && constraints ? std::span{constraints->request_reclaim_candidates}
+                                            : std::span<const CacheEvictionCandidates::Candidate>{},
+                   constraints ? (tier == 0 ? constraints->protected_locations : constraints->host_protected_locations)
+                               : empty,
+                   tier == 0 && constraints ? constraints->request_reclaim_locations : empty,
+                   [](CacheBlockLocation) { return false; })) {
+            const auto& index = store_.Groups()[c->group_id].Index();
+            auto key = index.KeyOf(pool, c->location);
+            const auto metadata = index.MetadataFor(pool, c->location);
+            if (!by_location_[tier].TryEmplace(c->location, components_[tier].size()).second) continue;
+            const bool reclaim =
+                tier == 0 && constraints && constraints->request_reclaim_locations.contains(c->location);
+            components_[tier].push_back(
+                {{c->group_id, c->location, key, reclaim},
+                 key ? layout_->Position(*key) : std::nullopt,
+                 metadata && (metadata->demoted || (metadata->session && metadata->session->demoted))});
+        }
+        for (std::size_t u = 0; u < points_.size(); ++u) {
+            for (std::size_t g = 0; g < store_.Groups().size(); ++g) {
+                if (!store_.GroupIsState(g)) continue;
+                const CacheKey key{.group_id = static_cast<std::uint32_t>(g), .content_hash = points_[u].hash};
+                if (auto loc = store_.LocationOf(pool, g, key); loc && !by_location_[tier].contains(*loc))
+                    held_[u] = true;
+            }
+        }
+    }
     bool CanRemoveHost(const CacheKey& key, CacheBlockLocation location) const {
         return !host_exclusions_->host_protected_locations.contains(location) &&
                store_.Groups()[key.group_id].Index().UnpinnedCandidateAt(Pool(1), location).has_value();
@@ -845,6 +844,9 @@ private:
             bool ordinary;
             std::int32_t fallback;
         };
+        // A Host landing first releases unreferenced copies. Only logical loss
+        // needs the Device census, including the State blocks pinned there.
+        if (!capacity_[0]) GatherCandidates(0, nullptr);
         std::vector<Choice> choices;
         for (std::size_t u = 0; u < points_.size(); ++u) {
             if (!baseline_[u] || held_[u] || work_.dropped.contains(u) || sizes[u] <= 0) continue;
@@ -1132,8 +1134,7 @@ TieredHostAllocation PlanTieredHostAllocation(const CacheStore& store, std::span
         if (auto plan = TryMirroredPlacement(store, CacheTier::kHost, empty_constraints, demand, started, &protection))
             return {std::move(plan), std::vector<bool>(groups.size(), true), segment_ends.size()};
     }
-    Planner planner{store, nullptr, allow_logical_loss ? CandidateScope::kBothTiers : CandidateScope::kHostOnly,
-                    started};
+    Planner planner{store, nullptr, CandidateScope::kHostPlacement, started};
     std::vector<bool> accepted(groups.size(), false);
     // A failed single-row trial restores exactly the same Work and demand.
     // Reuse that result only until another segment changes the plan.

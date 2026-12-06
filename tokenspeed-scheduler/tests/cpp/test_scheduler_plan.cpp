@@ -1410,6 +1410,16 @@ TEST_F(PrefillChunkYieldSuite, TheCarriedPromptsTakeAtMostTheKnob) {
     EXPECT_EQ(Round(), (PrefillRows{{"long", 88, 120, 120}}));
 }
 
+TEST_F(PrefillChunkYieldSuite, AShorterPromptFitsTheYieldLeftByAnEarlierWholePrompt) {
+    SubmitPrompt("long", MakeTokens(120, 1000));
+    EXPECT_EQ(Round(), (PrefillRows{{"long", 0, 32, 120}}));
+    SubmitPrompt("first", MakeTokens(12, 2000));
+    SubmitPrompt("middle", MakeTokens(8, 3000));
+    SubmitPrompt("last", MakeTokens(4, 4000));
+    EXPECT_EQ(Round(), (PrefillRows{{"first", 0, 12, 12}, {"last", 0, 4, 4}, {"long", 32, 48, 120}}));
+    EXPECT_EQ(Round(), (PrefillRows{{"middle", 0, 8, 8}, {"long", 48, 72, 120}}));
+}
+
 // A prompt larger than the knob never changes what a chunk gives way to: a
 // 17-token one is passed over, not a stop, so the chunk still gives way to
 // the two 8-token prompts behind it. And with 12 tokens left after p0, the
@@ -1646,7 +1656,7 @@ TEST_F(PrefillChunkYieldSuite, AResidentChunkFillsInRankOrderAfterItsAdmission) 
 // before a. "x" fits neither the knob beside s1 and s2 nor what is left.
 TEST_F(PrefillChunkYieldSuite, TheRankedFillEndsAtItsFirstCapacityFailure) {
     pages_ = 28;
-    Restart(16);
+    Restart(14);
     config_.enable_short_prefill_first = true;
     scheduler_ = std::make_unique<Scheduler>(config_);
     const std::vector<std::int32_t> earlier = MakeTokens(40, 5000);

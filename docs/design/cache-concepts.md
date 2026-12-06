@@ -3898,12 +3898,12 @@ bucket until any segment succeeds. Other groups and buckets are still tried;
 multi-block failures are not reused as single-block failures. No refusal is
 remembered across plans, and rejection counters still count every refused row.
 
-Optional Host placement keeps the complete cross-tier recovery view but builds
-only Host physical candidates. It cannot remove Device copies or choose a
-logical victim, so it needs neither the Device candidate census nor the Device
-held-State scan. Plans that permit logical loss, Device admission, compaction
-and cleaning retain both tiers' candidates and held checks. This changes the
-metadata prepared by the same planner, not its placement or retention rules.
+Host placement builds the cross-tier recovery view and its Host candidates.
+It collects Device candidates on the first logical loss trial, including
+Device State pins that protect a checkpoint from eviction. Subsequent trials
+in that plan reuse the census. A Host landing covered by free capacity or
+redundant Host copies avoids this Device scan. Optional Host placement stays
+on the physical release path.
 
 Device pressure first tries eligible copy-only releases across the candidate
 census before migration or logical loss. A batch preserves each available route by protecting its last required copy.

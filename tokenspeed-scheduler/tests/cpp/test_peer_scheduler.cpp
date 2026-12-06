@@ -361,6 +361,12 @@ TEST_P(PeerPrefillProgressTest, AConfirmedHostPrefixYieldsBudgetBeforeAdmissionC
     ASSERT_NE(batch, nullptr);
     EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"resident"}));
     EXPECT_EQ(batch->input_lengths, (std::vector<std::int32_t>{4}));
+    Send(reader, forward::ExtendResult{"resident", {}});
+    const auto next = Plan(reader);
+    const auto* next_batch = FindForwardBatch(next);
+    ASSERT_NE(next_batch, nullptr);
+    EXPECT_EQ(next_batch->request_ids, (std::vector<std::string>{"resident"}));
+    EXPECT_EQ(next_batch->input_lengths, (std::vector<std::int32_t>{8}));
 }
 
 INSTANTIATE_TEST_SUITE_P(SerialPolicies, PeerPrefillProgressTest,
