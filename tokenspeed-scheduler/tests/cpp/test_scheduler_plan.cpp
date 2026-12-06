@@ -1848,24 +1848,23 @@ TEST_F(PrefillChunkYieldSuite, TheBatchSlotsAndKvPagesBoundTheFill) {
     EXPECT_EQ(Round(), filled) << "a 6-page KV budget";
 }
 
-// The fill takes from the round's one list of whole prompts, so it probes at
-// most eight waiting prompts: behind seven too long to fill the 24 tokens the
-// junction leaves, the eighth fills 4 of them and the ninth, never probed,
-// waits, with the knob at 0 too.
-TEST_F(PrefillChunkYieldSuite, TheFillProbesAtMostEightPrompts) {
+// The boundary candidate fits beside the resident. A further identical
+// prompt would fit too if the policy walked beyond its lookahead.
+TEST_F(PrefillChunkYieldSuite, TheFillBoundsItsLookaheadWithAndWithoutYield) {
     hybrid_ = true;
     for (const std::int32_t yield : {16, 0}) {
-        SCOPED_TRACE(::testing::Message() << "knob " << yield);
+        SCOPED_TRACE(::testing::Message() << "yield " << yield);
         Restart(yield);
         const std::vector<std::int32_t> shared = MakeTokens(8, 5000);
         Publish("earlier", Extending(shared, {5100, 5101, 5102}));
         SubmitPrompt("holder", Extending(shared, MakeTokens(12, 8000)));
-        for (int i = 1; i <= 7; ++i) {
+        const int limit = yield > 0 ? 16 : 8;
+        for (int i = 1; i < limit; ++i) {
             SubmitPrompt("long" + std::to_string(i), MakeTokens(40, 10000 + 100 * i));
         }
-        SubmitPrompt("s8", MakeTokens(4, 2000));
-        SubmitPrompt("s9", MakeTokens(4, 3000));
-        EXPECT_EQ(Round(), (PrefillRows{{"s8", 0, 4, 4}, {"holder", 0, 8, 20}}));
+        SubmitPrompt("inside", MakeTokens(4, 2000));
+        SubmitPrompt("outside", MakeTokens(4, 3000));
+        EXPECT_EQ(Round(), (PrefillRows{{"inside", 0, 4, 4}, {"holder", 0, 8, 20}}));
     }
 }
 

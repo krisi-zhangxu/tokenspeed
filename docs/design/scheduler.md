@@ -443,7 +443,7 @@ cannot finish its prompt this round â€” a resident's, or a new prompt's first â€
 shares its forward with waiting bootstrapped prompts that fit whole: they
 fill the budget it leaves and, with `prefill_chunk_yield_tokens` N
 (`--prefill-chunk-yield-tokens`, opt-in), it first gives way to them. Once per
-round, `wholePromptsAfter` probes up to eight `Submitted` candidates (for a
+round, `wholePromptsAfter` probes up to sixteen `Submitted` candidates with chunk yield enabled, and eight with it disabled (for a
 new prompt's chunk, only those behind it). With chunk yield enabled, a
 candidate whose confirmed peer Host prefix is still held can use its published
 end to estimate the input tokens, replay included, when they fit the yield

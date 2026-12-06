@@ -51,8 +51,9 @@ std::vector<WholePrompt> wholePromptsAfter(PrefillSchedulingContext& context, st
     const auto& config = context.Config();
     const auto candidates = context.Candidates();
     std::vector<WholePrompt> prompts;
+    const auto probe_limit = config.prefill_chunk_yield_tokens > 0 ? 16 : kMaxYieldProbesPerRound;
     std::int32_t probes = 0;
-    for (std::size_t index = from; index < candidates.size() && probes < kMaxYieldProbesPerRound; ++index) {
+    for (std::size_t index = from; index < candidates.size() && probes < probe_limit; ++index) {
         Request* request = candidates[index];
         if (!request->Is<fsm::Submitted>() || !context.Eligible(*request)) continue;
         ++probes;
