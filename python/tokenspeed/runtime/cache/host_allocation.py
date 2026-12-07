@@ -23,21 +23,196 @@
 import ctypes
 import ctypes.util
 import logging
+import math
 import mmap
 import os
 import stat
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 
 HOST_BUFFER_ALIGNMENT_BYTES = 4096
 logger = logging.getLogger(__name__)
 
+_MPOL_PREFERRED = 1
 _MPOL_BIND = 2
 # Node mask width passed to the memory-policy calls; covers any host's node ids.
 _NODE_MASK_BITS = 1024
+_THP_COVERAGE_WARN_RATIO = 0.90
 
 # Keep mappings alive if CUDA refuses to release their registrations.
 _failed_registrations: list[mmap.mmap] = []
+
+
+def _clear_cuda_last_error() -> None:
+    """Clear a sticky CUDA runtime error after a failed ``cudaHostRegister``."""
+    for lib_name in (None, "libcudart.so"):
+        try:
+            fn = getattr(ctypes.CDLL(lib_name), "cudaGetLastError", None)
+            if fn is not None:
+                fn.restype = ctypes.c_int
+                fn()
+                return
+        except OSError:
+            continue
+
+
+def hugepage_size_bytes() -> int | None:
+    """Return the kernel's default huge-page size in bytes on Linux, else None."""
+    if sys.platform != "linux":
+        return None
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as handle:
+            for line in handle:
+                if line.startswith("Hugepagesize:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        size_kib = int(parts[1])
+                        if size_kib > 0:
+                            return size_kib * 1024
+                    break
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def smaps_anon_hugepages_bytes(address: int, nbytes: int) -> int | None:
+    """Return ``AnonHugePages`` in bytes for VMAs overlapping ``[address, address + nbytes)``."""
+    if sys.platform != "linux" or nbytes <= 0:
+        return None
+    target_end = address + nbytes
+    total_kib = 0
+    matched_any = False
+    in_range = False
+    try:
+        with open("/proc/self/smaps", encoding="utf-8") as handle:
+            for line in handle:
+                if "-" in line and " " in line and ":" not in line.split(" ", 1)[0]:
+                    span = line.split(" ", 1)[0]
+                    lo_s, hi_s = span.split("-", 1)
+                    lo = int(lo_s, 16)
+                    hi = int(hi_s, 16)
+                    in_range = lo < target_end and hi > address
+                    if in_range:
+                        matched_any = True
+                elif in_range and line.startswith("AnonHugePages:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        total_kib += int(parts[1])
+    except (OSError, ValueError):
+        return None
+    return total_kib * 1024 if matched_any else None
+
+
+def prefer_local_numa(address: int, nbytes: int, numa_node: int | None) -> None:
+    """Best-effort ``MPOL_PREFERRED`` placement before pages are faulted."""
+    if sys.platform != "linux" or numa_node is None or nbytes <= 0:
+        return
+    try:
+        library = ctypes.util.find_library("numa")
+        if library is None:
+            return
+        bind = ctypes.CDLL(library, use_errno=True).mbind
+        bind.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_uint,
+        ]
+        bind.restype = ctypes.c_int
+        word_bits = ctypes.sizeof(ctypes.c_ulong) * 8
+        words = max(1, (numa_node + 1 + word_bits - 1) // word_bits)
+        mask = (ctypes.c_ulong * words)()
+        mask[numa_node // word_bits] |= 1 << (numa_node % word_bits)
+        maxnode = words * word_bits + 1
+        if bind(address, nbytes, _MPOL_PREFERRED, mask, maxnode, 0) != 0:
+            logger.debug(
+                f"mbind(MPOL_PREFERRED, node={numa_node}) failed: errno={ctypes.get_errno()}"
+            )
+    except (OSError, AttributeError) as exc:
+        logger.debug(f"Cannot set preferred NUMA policy: {exc}")
+
+
+def allocate_exact_pinned_tensor(
+    shape: tuple[int, ...],
+    dtype,
+    *,
+    advise_hugepages: bool = True,
+    numa_node: int | None = None,
+):
+    """Allocate a page-locked CPU tensor at its exact size with optional Linux THP.
+
+    Bypasses PyTorch's caching host allocator (which rounds large pinned blocks
+    up to powers of two) by backing the tensor with a dedicated anonymous
+    mapping registered via ``cudaHostRegister``. When ``advise_hugepages`` is
+    enabled and the table is at least one huge page, the mapping is aligned to
+    the kernel's huge-page size and advised with ``MADV_HUGEPAGE`` before
+    registration faults the pages.
+
+    Falls back to ``torch.empty(..., pin_memory=True)`` on non-CUDA platforms
+    or if registration fails.
+    """
+    import torch
+
+    numel = math.prod(shape)
+    element_size = torch.empty((), dtype=dtype).element_size()
+    nbytes = numel * element_size
+    if nbytes == 0 or torch.version.cuda is None:
+        return torch.empty(shape, dtype=dtype, device="cpu", pin_memory=True)
+
+    reg_bytes = registered_host_bytes(nbytes)
+    hp_size = hugepage_size_bytes() if advise_hugepages else None
+    align_bytes = (
+        hp_size
+        if hp_size is not None and hp_size > mmap.PAGESIZE and reg_bytes >= hp_size
+        else 0
+    )
+    backing: _RegisteredHostBuffer | None = None
+    try:
+        backing = _RegisteredHostBuffer(reg_bytes, align_bytes=align_bytes)
+        if numa_node is not None:
+            prefer_local_numa(backing.pointer, reg_bytes, numa_node)
+        backing.register(
+            reg_bytes, serialize=False, advise_hugepages=bool(align_bytes)
+        )
+        if align_bytes:
+            coverable = (reg_bytes // align_bytes) * align_bytes
+            huge_bytes = smaps_anon_hugepages_bytes(backing.pointer, reg_bytes)
+            if huge_bytes is not None and coverable > 0:
+                ratio = huge_bytes / coverable
+                if ratio < _THP_COVERAGE_WARN_RATIO:
+                    logger.warning(
+                        f"Pinned host table ({nbytes / (1 << 30):.2f} GiB) THP coverage "
+                        f"is {ratio * 100:.1f}% ({huge_bytes / (1 << 30):.2f}/"
+                        f"{coverable / (1 << 30):.2f} GiB, hugepage={align_bytes >> 20} MiB). "
+                        "Check /sys/kernel/mm/transparent_hugepage/enabled or host memory fragmentation."
+                    )
+                else:
+                    logger.info(
+                        f"Pinned host table ({nbytes / (1 << 30):.2f} GiB) backed by THP: "
+                        f"{ratio * 100:.1f}% ({huge_bytes / (1 << 30):.2f}/"
+                        f"{coverable / (1 << 30):.2f} GiB, hugepage={align_bytes >> 20} MiB)"
+                    )
+        return (
+            torch.frombuffer(
+                backing, dtype=torch.uint8, count=nbytes, offset=backing.offset
+            )
+            .view(dtype)
+            .view(shape)
+        )
+    except (OSError, RuntimeError) as exc:
+        if backing is not None:
+            try:
+                backing.close()
+            except BaseException:
+                pass
+        logger.warning(
+            f"Exact-size pinned host allocation failed ({exc}); "
+            "falling back to torch.empty(..., pin_memory=True)"
+        )
+        return torch.empty(shape, dtype=dtype, device="cpu", pin_memory=True)
 
 
 def host_register_enabled() -> bool:
@@ -195,45 +370,78 @@ class _RegisteredHostBuffer(mmap.mmap):
     PyTorch's caching host allocator cannot track these external registrations.
     """
 
-    def __new__(cls, nbytes: int):
+    def __new__(cls, nbytes: int, *, align_bytes: int = 0):
+        total = nbytes + align_bytes if align_bytes > mmap.PAGESIZE else nbytes
         return super().__new__(
-            cls, -1, nbytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
+            cls, -1, total, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
         )
 
-    def __init__(self, nbytes: int):
+    def __init__(self, nbytes: int, *, align_bytes: int = 0):
         import torch
 
+        base = ctypes.addressof(ctypes.c_char.from_buffer(self))
+        self._offset = (-base) % align_bytes if align_bytes > mmap.PAGESIZE else 0
+        self._length = nbytes
+        self._pointer = base + self._offset
         self._registered: list[int] = []
         self._torch = torch
         self._runtime = torch.cuda.cudart()
         self._device = torch.cuda.current_device()
 
-    def register(self, chunk_bytes: int, *, serialize: bool) -> None:
-        pointer = ctypes.addressof(ctypes.c_char.from_buffer(self))
+    @property
+    def offset(self) -> int:
+        return self._offset
+
+    @property
+    def pointer(self) -> int:
+        return self._pointer
+
+    def register(
+        self,
+        chunk_bytes: int,
+        *,
+        serialize: bool,
+        advise_hugepages: bool = False,
+    ) -> None:
+        if (
+            advise_hugepages
+            and hasattr(self, "madvise")
+            and hasattr(mmap, "MADV_HUGEPAGE")
+        ):
+            try:
+                self.madvise(mmap.MADV_HUGEPAGE, self._offset, self._length)
+            except OSError as exc:
+                logger.debug(f"madvise(MADV_HUGEPAGE) skipped: {exc}")
         # This is host-memory lifetime management, not a kernel dispatch. The
         # CUDA-only option deliberately bypasses the caching host allocator.
         with _host_register_lock() if serialize else nullcontext():
             try:
-                for offset in range(0, len(self), chunk_bytes):
-                    size = min(chunk_bytes, len(self) - offset)
-                    result = self._runtime.cudaHostRegister(pointer + offset, size, 0)
+                for offset in range(0, self._length, chunk_bytes):
+                    size = min(chunk_bytes, self._length - offset)
+                    result = self._runtime.cudaHostRegister(
+                        self._pointer + offset, size, 0
+                    )
                     if int(result):
+                        _clear_cuda_last_error()
                         raise RuntimeError(
                             f"cudaHostRegister failed: offset={offset}, bytes={size}, "
-                            f"total={len(self)}, status={result}"
+                            f"total={self._length}, status={result}"
                         )
-                    self._registered.append(pointer + offset)
+                    self._registered.append(self._pointer + offset)
             except BaseException:
                 self._unregister()
                 raise
         logger.info(
-            f"Registered Host buffer: bytes={len(self)}, "
+            f"Registered Host buffer: bytes={self._length}, "
             f"chunk_bytes={chunk_bytes}, chunks={len(self._registered)}, "
-            f"serialize={serialize}"
+            f"serialize={serialize}, advise_hugepages={advise_hugepages}"
         )
 
     def _unregister(self) -> None:
         if not self._registered:
+            return
+        if sys.is_finalizing():
+            self._registered.clear()
             return
         with self._torch.cuda.device(self._device):
             self._torch.cuda.synchronize(self._device)
@@ -241,14 +449,18 @@ class _RegisteredHostBuffer(mmap.mmap):
                 pointer = self._registered[-1]
                 result = self._runtime.cudaHostUnregister(pointer)
                 if int(result):
+                    _clear_cuda_last_error()
                     raise RuntimeError(f"cudaHostUnregister failed: status={result}")
                 self._registered.pop()
 
     def close(self) -> None:
         self._unregister()
-        super().close()
+        if not self.closed:
+            super().close()
 
     def __del__(self):
+        if sys.is_finalizing():
+            return
         try:
             self.close()
         except BaseException:

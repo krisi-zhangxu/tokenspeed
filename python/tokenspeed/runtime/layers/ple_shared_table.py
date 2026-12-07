@@ -130,6 +130,15 @@ class PLESharedTable:
                         with mmap.mmap(f.fileno(), nbytes) as region:
                             addr = ctypes.addressof(ctypes.c_char.from_buffer(region))
                             _prefer_local_numa(addr, nbytes, nodes)
+                            if hasattr(region, "madvise") and hasattr(
+                                mmap, "MADV_HUGEPAGE"
+                            ):
+                                try:
+                                    region.madvise(mmap.MADV_HUGEPAGE)
+                                except OSError as exc:
+                                    logger.debug(
+                                        f"PLE shared-memory MADV_HUGEPAGE skipped: {exc}"
+                                    )
                         os.posix_fallocate(f.fileno(), 0, nbytes)
                 except OSError as exc:
                     error = str(exc)
