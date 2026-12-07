@@ -91,6 +91,7 @@ use crate::{
     peer::{Peer, PeerError},
     relay::{self, RelayError},
     request::RequestGrammar,
+    request_stats::PdTimings,
     shared_l2::{Pool, PoolClient, PoolError},
 };
 
@@ -669,6 +670,10 @@ pub struct Subsystems {
     /// on the executors' reports every round, and flushes delete the tier's
     /// namespace. `None` without the tier.
     pub l3: Option<ts_l3::Executor>,
+    /// With peer prefix sharing, this rank's part of it: started over the
+    /// loop's scheduler, which its endpoint serves between rounds. `None`
+    /// without. Declared before `disk` to match [`EventLoop`] drop order.
+    pub peer: Option<Peer>,
     /// With the Disk tier (`docs/rfcs/0006-disk-tier.md`), this rank's
     /// executor and file: the replica agrees on what the executors finished
     /// every round. `None` without the tier, which excludes L3.
@@ -678,10 +683,6 @@ pub struct Subsystems {
     /// With a shared L2 pool as the Host tier, this rank's client of the
     /// pool's owner. `None` without one.
     pub shared_l2: Option<Box<dyn PoolClient + Send>>,
-    /// With peer prefix sharing, this rank's part of it: started over the
-    /// loop's scheduler, which its endpoint serves between rounds. `None`
-    /// without.
-    pub peer: Option<Peer>,
 }
 
 /// Fences issued through the forward queue, and the prefix every replica
@@ -715,12 +716,14 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     /// The L3 tier: this rank's executor and the replica's agreement.
     l3: Option<Tier>,
     l3_metrics: Option<L3Metrics>,
+    /// Peer sharing drops before `disk` so its push workers release their
+    /// executor and staging-ring references before `DiskTier` closes.
+    peer: Option<Peer>,
     /// The Disk tier: this rank's executor and the replica's agreement.
     disk: Option<DiskTier>,
     disk_metrics: Option<DiskMetrics>,
     /// The shared L2 pool: this rank's client and the writes in flight there.
     shared_l2: Option<Pool>,
-    peer: Option<Peer>,
     /// The peer clock the replica agreed on this round.
     peer_now_us: i64,
     /// Admissions waiting for their grammars to compile, in arrival order.
@@ -1396,12 +1399,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             .scheduler
             .next_execution_plan(allow_prefill, self.config.prefill_delay.is_some());
         let has_device_copies = plan.has_pages_to_copy();
-        let sample_ttft = self.outputs.ttft_sampling_enabled();
+        let collect_pd_timings = self.outputs.role() != crate::output::Role::Plain;
         let debug = tracing::enabled!(tracing::Level::DEBUG);
         // Reading the batch crosses FFI and copies its arrays.
-        if sample_ttft || debug {
+        if collect_pd_timings || debug {
             if let Some(batch) = plan.remote_prefill() {
-                if sample_ttft {
+                if collect_pd_timings {
                     self.outputs.mark_planned(&batch.request_ids, true);
                 }
                 if debug {
@@ -1450,7 +1453,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             .into_iter()
             .next()
             .filter(|batch| !batch.request_ids.is_empty());
-        if sample_ttft {
+        if collect_pd_timings {
             if let Some(batch) = &forward {
                 self.outputs.mark_planned(&batch.request_ids, false);
             }
@@ -1644,6 +1647,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             let (prompt_tokens, cache_hit_tokens) = self.outputs.take_request_tokens();
             metrics.record_request_tokens(prompt_tokens, cache_hit_tokens);
             let request = self.outputs.take_request_metrics();
+            for (phase, seconds) in request.pd_phase_seconds {
+                metrics.observe_pd_phase(phase, seconds);
+            }
             for (_, lookup, admission, aborted) in request.peer_stops {
                 let outcome = if aborted { "cancelled" } else { "no_gain" };
                 if let Some(start) = admission {
@@ -4520,12 +4526,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                             } else {
                                 match self.reserve_bootstrap_room(admission.bootstrap.as_ref()) {
                                     Ok(room_lease) => {
-                                        if self.owns_frontend() {
-                                            self.outputs.sample_ttft(
-                                                &mut admission.state,
-                                                admission.bootstrap.as_ref(),
-                                            );
-                                        }
+                                        admission.state.pd_timings =
+                                            PdTimings::new(self.outputs.role(), Instant::now());
                                         if let Some(metadata_bytes) =
                                             staged_bytes.filter(|_| admission.bootstrap.is_some())
                                         {
